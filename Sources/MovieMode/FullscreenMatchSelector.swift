@@ -13,10 +13,6 @@ enum FullscreenMatchSelector {
         let displayID: String
         let bundleIdentifier: String
         let score: Int
-
-        var candidate: Candidate {
-            Candidate(displayID: displayID, bundleIdentifier: bundleIdentifier, score: score)
-        }
     }
 
     static let nativePlayerBundleIdentifiers: Set<String> = [
@@ -286,21 +282,11 @@ enum FullscreenMatchSelector {
                 height: boundsDict["Height"] ?? 0
             )
 
-            guard let (screen, coverage, displayBounds) = matchingScreenInQuartz(
+            guard let (screen, coverage, _) = matchingScreenInQuartz(
                 for: quartzBounds,
                 among: screens,
                 bundleID: bundleID,
                 layer: layer
-            ) else {
-                continue
-            }
-
-            guard layerIsEligible(
-                layer,
-                bundleID: bundleID,
-                coverage: coverage,
-                quartzWindowBounds: quartzBounds,
-                displayBounds: displayBounds
             ) else {
                 continue
             }
@@ -477,11 +463,11 @@ enum FullscreenMatchSelector {
             }
 
             let coverage = coverageRatio(windowBounds: windowBounds, screenFrame: displayBounds)
-            guard qualifiesForScreen(
+            guard layerIsEligible(
+                layer,
                 bundleID: bundleID,
-                layer: layer,
                 coverage: coverage,
-                windowBounds: windowBounds,
+                quartzWindowBounds: windowBounds,
                 displayBounds: displayBounds
             ) else {
                 continue
@@ -499,73 +485,6 @@ enum FullscreenMatchSelector {
         }
 
         return (bestMatch, bestCoverage, bestDisplayBounds)
-    }
-
-    private static func qualifiesForScreen(
-        bundleID: String,
-        layer: Int,
-        coverage: CGFloat,
-        windowBounds: CGRect,
-        displayBounds: CGRect
-    ) -> Bool {
-        if nativePlayerBundleIdentifiers.contains(bundleID) {
-            return nativePlayerQualifies(
-                windowBounds: windowBounds,
-                displayBounds: displayBounds,
-                coverage: coverage
-            )
-        }
-
-        if browserBundleIdentifiers.contains(bundleID) {
-            if ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
-                windowBounds: windowBounds,
-                displayBounds: displayBounds,
-                tolerance: browserFullscreenTolerance
-            ) {
-                return true
-            }
-
-            if layer >= 1 && coverage >= browserPresentationMinCoverage {
-                return true
-            }
-
-            return layer > 0 && coverage >= 0.95
-        }
-
-        return coverage >= browserMinCoverage
-    }
-
-    private static func matchingScreen(
-        for windowBounds: CGRect,
-        among screens: [NSScreen],
-        bundleID: String,
-        frontmostBundleIdentifier: String?
-    ) -> NSScreen? {
-        let minCoverage: CGFloat
-        if nativePlayerBundleIdentifiers.contains(bundleID) {
-            minCoverage = nativePlayerStrictMinCoverage
-        } else if browserBundleIdentifiers.contains(bundleID) {
-            minCoverage = browserMinCoverage
-        } else {
-            minCoverage = browserMinCoverage
-        }
-
-        var bestMatch: NSScreen?
-        var bestCoverage: CGFloat = 0
-
-        for screen in screens {
-            let coverage = coverageRatio(windowBounds: windowBounds, screenFrame: screen.frame)
-            guard coverage >= minCoverage else {
-                continue
-            }
-
-            if coverage > bestCoverage {
-                bestCoverage = coverage
-                bestMatch = screen
-            }
-        }
-
-        return bestMatch
     }
 
     private static func matchingScreenForAccessibility(

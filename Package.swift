@@ -19,6 +19,10 @@ let package = Package(
         .testTarget(
             name: "FocusMonitorCoreTests",
             dependencies: ["FocusMonitorCore"]
+        ),
+        .testTarget(
+            name: "MovieModeTests",
+            dependencies: ["MovieMode"]
         )
     ]
 )
