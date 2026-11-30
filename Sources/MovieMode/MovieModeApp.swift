@@ -1,15 +1,15 @@
 import AppKit
 import FocusMonitorCore
-import SwiftUI
 
 @main
-struct MovieModeApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        // Menu bar (LSUIElement) apps cannot use the system Settings window; AppDelegate opens a custom window.
-        Settings {
-            EmptyView()
+@MainActor
+enum MovieModeApp {
+    static func main() {
+        let application = NSApplication.shared
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) {
+            application.run()
         }
     }
 }
@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeScreenChanges()
         observeWorkspaceEvents()
         configureSettings()
+        coordinator.activateManualMovieMode()
         configureDetector()
         updateStatusItem()
     }

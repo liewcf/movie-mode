@@ -68,6 +68,10 @@ public final class MovieModeCoordinator: ObservableObject {
             return
         }
 
+        activateManualMovieMode()
+    }
+
+    public func activateManualMovieMode() {
         let displays = displayProvider.currentDisplays()
         let policy = settings.visibilityPolicy
         let shieldIDs = policy.manualShieldDisplayIDs(displays: displays)

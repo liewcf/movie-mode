@@ -16,7 +16,7 @@
   <img src="Assets/MovieMode-Screenshot.png" alt="MovieMode menu bar screenshot" width="311">
 </p>
 
-MovieMode is a small macOS menu bar app that helps you watch on one display while visually blacking out the others. Turn it on manually from the menu bar, or enable **auto movie mode** to shield extra displays when fullscreen playback starts.
+MovieMode is a small macOS menu bar app that helps you watch on one display while visually blacking out the others. Movie mode starts when you open the app. You can toggle it from the menu bar or enable **auto movie mode** to shield extra displays when fullscreen playback starts.
 
 > MovieMode creates black shield windows on non-main displays. It does not sleep, power off, disable, mirror, or rearrange monitors.
 
@@ -107,7 +107,7 @@ No. MovieMode visually blacks out extra displays with black windows. Your monito
 
 ### Which display stays visible?
 
-By default, **Playing display** keeps the fullscreen monitor visible and shields the rest. With **Also keep Main Display visible** enabled, the macOS main display stays visible too. Change the rule in Settings.
+By default, the macOS main display stays visible at launch. With **Playing display**, auto movie mode keeps the fullscreen monitor visible. With **Also keep Main Display visible** enabled, the main display stays visible during fullscreen playback too. If your selected **Watch display** is disconnected at launch, MovieMode keeps the main display visible. Change the rule in Settings.
 
 ### Does auto mode work with VLC, IINA, and YouTube?
 

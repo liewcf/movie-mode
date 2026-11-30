@@ -4,6 +4,24 @@ import XCTest
 
 final class MovieModeCoordinatorTests: XCTestCase {
     @MainActor
+    func testManualActivationKeepsMainVisibleWhenWatchDisplayIsDisconnected() {
+        let provider = FakeDisplayProvider(displays: [
+            DisplaySnapshot(id: "side", frame: .zero, isMain: false),
+            DisplaySnapshot(id: "main", frame: .zero, isMain: true),
+        ])
+        let shieldManager = FakeShieldManager()
+        let controller = DisplayShieldController(displayProvider: provider, shieldManager: shieldManager)
+        let settings = MovieModeSettings(displayRule: .watch, pinMainDisplay: false, watchDisplayID: "tv")
+        let coordinator = MovieModeCoordinator(displayProvider: provider, shieldController: controller, settings: settings)
+
+        coordinator.activateManualMovieMode()
+
+        XCTAssertTrue(controller.isMovieModeActive)
+        XCTAssertEqual(controller.activationSource, .manual)
+        XCTAssertEqual(shieldManager.shownDisplayIDs, ["side"])
+    }
+
+    @MainActor
     func testAutoEnterAppliesShieldsOnSideDisplay() {
         let provider = FakeDisplayProvider(displays: [
             DisplaySnapshot(id: "main", frame: .zero, isMain: true),

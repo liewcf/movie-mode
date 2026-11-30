@@ -42,7 +42,11 @@ public struct DisplayVisibilityPolicy: Equatable, Sendable {
 
     public func shieldDisplayIDs(displays: [DisplaySnapshot], playingDisplayID: String?) -> Set<String> {
         let allIDs = Set(displays.map(\.id))
-        return allIDs.subtracting(visibleDisplayIDs(displays: displays, playingDisplayID: playingDisplayID))
+        var shieldIDs = allIDs.subtracting(visibleDisplayIDs(displays: displays, playingDisplayID: playingDisplayID))
+        if shieldIDs == allIDs, let fallbackDisplay = displays.first(where: \.isMain) ?? displays.first {
+            shieldIDs.remove(fallbackDisplay.id)
+        }
+        return shieldIDs
     }
 
     public func shouldAutoActivate(displays: [DisplaySnapshot], playingDisplayID: String?) -> Bool {
@@ -60,12 +64,8 @@ public struct DisplayVisibilityPolicy: Equatable, Sendable {
         }
     }
 
-    /// Manual toggle when no fullscreen playing display is known: shield all non-main displays (legacy v1 behavior).
+    /// Applies the display rule before a fullscreen playback display is known.
     public func manualShieldDisplayIDs(displays: [DisplaySnapshot]) -> Set<String> {
-        if rule == .playing, pinMainDisplay == false {
-            return Set(displays.filter { !$0.isMain }.map(\.id))
-        }
-
-        return shieldDisplayIDs(displays: displays, playingDisplayID: nil)
+        shieldDisplayIDs(displays: displays, playingDisplayID: nil)
     }
 }

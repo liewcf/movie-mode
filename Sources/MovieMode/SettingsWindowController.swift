@@ -36,6 +36,7 @@ final class SettingsWindowController {
         window.contentMinSize = Self.windowSize
         window.setContentSize(Self.windowSize)
         window.center()
+        window.isRestorable = false
         window.isReleasedWhenClosed = false
         self.window = window
 
