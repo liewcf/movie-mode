@@ -28,8 +28,7 @@ public final class DisplayShieldController: ObservableObject {
 
     private let displayProvider: DisplayProviding
     private let shieldManager: ShieldManaging
-    private var activeTokens: [DisplayShieldToken] = []
-    private var appliedDisplayFrames: [String: CGRect] = [:]
+    private var activeShields: [String: (token: DisplayShieldToken, frame: CGRect)] = [:]
 
     public init(displayProvider: DisplayProviding, shieldManager: ShieldManaging) {
         self.displayProvider = displayProvider
@@ -37,7 +36,11 @@ public final class DisplayShieldController: ObservableObject {
     }
 
     public var toggleTitle: String {
-        isMovieModeActive ? "Stop Movie Mode" : "Start Movie Mode"
+        switch activationSource {
+        case .auto: return "Switch to Manual Movie Mode"
+        case .manual: return "Stop Movie Mode"
+        case nil: return "Start Movie Mode"
+        }
     }
 
     public var menuBarSymbolName: String {
@@ -98,74 +101,33 @@ public final class DisplayShieldController: ObservableObject {
 
     private func applyShields(shieldDisplayIDs: Set<String>) {
         let displaysByID = Dictionary(
-            uniqueKeysWithValues: displayProvider.currentDisplays().map { ($0.id, $0) }
+            displayProvider.currentDisplays().map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
-        let currentIDs = Set(activeTokens.map(\.displayID))
-
-        if currentIDs == shieldDisplayIDs {
-            let geometryMatches = shieldDisplayIDs.allSatisfy { displayID in
-                guard let display = displaysByID[displayID], let applied = appliedDisplayFrames[displayID] else {
-                    return false
-                }
-
-                return display.frame == applied
+        for (displayID, shield) in activeShields {
+            if !shieldDisplayIDs.contains(displayID) || displaysByID[displayID]?.frame != shield.frame {
+                shieldManager.closeShield(shield.token)
+                activeShields.removeValue(forKey: displayID)
             }
-
-            if geometryMatches {
-                shieldedDisplayCount = activeTokens.count
-                return
-            }
-
-            recreateShields(for: shieldDisplayIDs, displaysByID: displaysByID)
-            shieldedDisplayCount = activeTokens.count
-            return
         }
 
-        let toRemove = currentIDs.subtracting(shieldDisplayIDs)
-        for token in activeTokens where toRemove.contains(token.displayID) {
-            shieldManager.closeShield(token)
-            appliedDisplayFrames.removeValue(forKey: token.displayID)
-        }
-        activeTokens.removeAll { toRemove.contains($0.displayID) }
-
-        let existingIDs = Set(activeTokens.map(\.displayID))
-        for displayID in shieldDisplayIDs where !existingIDs.contains(displayID) {
-            guard let display = displaysByID[displayID] else {
+        for displayID in shieldDisplayIDs where activeShields[displayID] == nil {
+            guard let display = displaysByID[displayID], let token = shieldManager.showShield(on: display) else {
                 continue
             }
-
-            if let token = shieldManager.showShield(on: display) {
-                activeTokens.append(token)
-                appliedDisplayFrames[displayID] = display.frame
-            }
+            activeShields[displayID] = (token, display.frame)
         }
 
-        shieldedDisplayCount = activeTokens.count
-    }
-
-    private func recreateShields(for shieldDisplayIDs: Set<String>, displaysByID: [String: DisplaySnapshot]) {
-        for token in activeTokens {
-            shieldManager.closeShield(token)
-        }
-        activeTokens.removeAll()
-        appliedDisplayFrames.removeAll()
-
-        for displayID in shieldDisplayIDs {
-            guard let display = displaysByID[displayID] else {
-                continue
-            }
-
-            if let token = shieldManager.showShield(on: display) {
-                activeTokens.append(token)
-                appliedDisplayFrames[displayID] = display.frame
-            }
+        if shieldedDisplayCount != activeShields.count {
+            shieldedDisplayCount = activeShields.count
         }
     }
 
     private func closeActiveShields() {
-        activeTokens.forEach { shieldManager.closeShield($0) }
-        activeTokens.removeAll()
-        appliedDisplayFrames.removeAll()
+        for shield in activeShields.values {
+            shieldManager.closeShield(shield.token)
+        }
+        activeShields.removeAll()
         shieldedDisplayCount = 0
     }
 }

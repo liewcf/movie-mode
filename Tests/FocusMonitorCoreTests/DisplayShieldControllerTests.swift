@@ -105,4 +105,25 @@ final class DisplayShieldControllerTests: XCTestCase {
         XCTAssertEqual(shieldManager.shownDisplayIDs, ["side", "side"])
         XCTAssertEqual(controller.shieldedDisplayCount, 1)
     }
+
+    @MainActor
+    func testRefreshReopensOnlyShieldsWithChangedGeometryOrMembership() {
+        let main = DisplaySnapshot(id: "main", frame: .zero, isMain: true)
+        let resized = DisplaySnapshot(id: "resized", frame: CGRect(x: 0, y: 0, width: 1920, height: 1080), isMain: false)
+        let unchanged = DisplaySnapshot(id: "unchanged", frame: .zero, isMain: false)
+        let removed = DisplaySnapshot(id: "removed", frame: .zero, isMain: false)
+        let added = DisplaySnapshot(id: "added", frame: .zero, isMain: false)
+        let provider = FakeDisplayProvider(displays: [main, resized, unchanged, removed])
+        let shieldManager = FakeShieldManager()
+        let controller = DisplayShieldController(displayProvider: provider, shieldManager: shieldManager)
+        controller.activateMovieMode(shieldDisplayIDs: ["resized", "unchanged", "removed"], activationSource: .manual)
+
+        let newFrame = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        provider.displays = [main, DisplaySnapshot(id: "resized", frame: newFrame, isMain: false), unchanged, added]
+        controller.refreshDisplayConfiguration(shieldDisplayIDs: ["resized", "unchanged", "added"])
+
+        XCTAssertEqual(shieldManager.closedTokens.map(\.displayID).sorted(), ["removed", "resized"])
+        XCTAssertEqual(shieldManager.shownDisplayIDs.dropFirst(3).sorted(), ["added", "resized"])
+        XCTAssertEqual(controller.shieldedDisplayCount, 3)
+    }
 }

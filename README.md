@@ -18,7 +18,7 @@
 
 MovieMode is a small macOS menu bar app that helps you watch on one display while visually blacking out the others. Movie mode starts when you open the app. You can toggle it from the menu bar or enable **auto movie mode** to shield extra displays when fullscreen playback starts.
 
-> MovieMode creates black shield windows on non-main displays. It does not sleep, power off, disable, mirror, or rearrange monitors.
+> The displays you cover stay connected and powered on. MovieMode places a black window over each one.
 
 ## What It Does
 
@@ -32,9 +32,9 @@ MovieMode is a small macOS menu bar app that helps you watch on one display whil
 
 ### Download From Releases
 
-For normal use, download the latest `MovieMode.app` from [GitHub Releases](https://github.com/liewcf/movie-mode/releases).
+Download the MovieMode zip from [GitHub Releases](https://github.com/liewcf/movie-mode/releases), unzip it, and move `MovieMode.app` to Applications. The published v0.2.0 build starts with movie mode off. From v0.3.0, opening the app immediately shields the displays selected by your display rule.
 
-Early builds may be unsigned. If macOS blocks the app the first time you open it, right-click `MovieMode.app`, choose **Open**, then confirm that you want to open it.
+The published v0.1.0 and v0.2.0 downloads lack an Apple Developer ID signature. If macOS blocks a download, you can build the app from source using the steps below.
 
 ### Build From Source
 
@@ -49,7 +49,7 @@ cd movie-mode
 ./script/build_and_run.sh
 ```
 
-The script builds `dist/MovieMode.app`, installs the app icon, launches MovieMode as a menu bar accessory, and replaces any existing `MovieMode` or legacy `FocusMonitor` process.
+The script builds and launches `dist/MovieMode.app`. Use `./script/build_and_run.sh --build-only` to build the app and keep your displays available.
 
 ## Use MovieMode
 
@@ -70,7 +70,7 @@ When movie mode is on, the menu bar icon changes and shield windows cover the di
 
 Auto mode is off by default. Manual left-click still works when auto is off.
 
-**Left-click while auto is active:** first click keeps movie mode on but switches to manual control (fullscreen exit will not auto-dismiss). Click again to turn movie mode off.
+**Left-click while auto is active:** first click keeps movie mode on but switches to manual control (fullscreen exit will not auto-dismiss). Click again to turn movie mode off. Auto mode can activate again for the next fullscreen session.
 
 Open **Settings** from the menu bar right-click menu (not from the system Settings app). MovieMode is a menu bar accessory and uses its own settings window.
 
@@ -84,7 +84,7 @@ After changing the app, rebuild before launching from `dist/`:
 
 MovieMode runs locally on your Mac. It has no accounts, no analytics, and no network service.
 
-Version 1 only creates visual shield windows. It does not use private display APIs or change monitor power state.
+Your display rule and detection preferences are stored in macOS user defaults.
 
 ## Build And Test
 
@@ -93,11 +93,19 @@ swift build
 swift test
 ```
 
-For a quick launch check:
+To check that the packaged app can create its menu bar item without shielding your displays:
 
 ```sh
 ./script/build_and_run.sh --verify
 ```
+
+To build a release zip for Apple silicon and Intel Macs:
+
+```sh
+./script/build_and_run.sh --package
+```
+
+The script writes the versioned zip to `dist/`. The bundled app uses a local ad hoc signature. It has no Developer ID signature or Apple notarization.
 
 ## FAQ
 
@@ -111,15 +119,11 @@ By default, the macOS main display stays visible at launch. With **Playing displ
 
 ### Does auto mode work with VLC, IINA, and YouTube?
 
-Yes. VLC and IINA work with the built-in window detection. Browsers are more reliable when **Use Accessibility for browser detection** is enabled in Settings.
+MovieMode looks for fullscreen windows from supported players and browsers. It uses their size and position as a playback signal, so a fullscreen browser window can trigger it even when a video is paused. Optional Accessibility access lets it also check fullscreen state in the frontmost supported browser.
 
 ### Does MovieMode read my screen or send data anywhere?
 
-No network usage. Optional Accessibility access is only used to detect fullscreen browser windows when you enable that setting. Window detection otherwise uses local window information from macOS.
-
-### Why does macOS warn me when opening the app?
-
-Early public builds may be unsigned. If you trust the build, right-click the app, choose **Open**, and confirm the prompt.
+Auto mode reads window metadata from macOS. If you enable Accessibility detection, it also checks the focused window in the frontmost supported browser for fullscreen state and dimensions. MovieMode does not capture screen images or transmit window data.
 
 ### How do I quit MovieMode?
 
@@ -132,6 +136,8 @@ MovieMode is a SwiftPM macOS app.
 - Public app identity, executable target, bundle, and process name: `MovieMode`
 - Internal testable core module: `FocusMonitorCore`
 - Built app bundle: `dist/MovieMode.app`
+
+See the [changelog](CHANGELOG.md) for version history.
 
 ## License
 

@@ -4,13 +4,14 @@ import FocusMonitorCore
 struct AppKitDisplayProvider: DisplayProviding {
     func currentDisplays() -> [DisplaySnapshot] {
         let screens = NSScreen.screens
-        let mainScreenID = NSScreen.main?.movieModeScreenID ?? screens.first?.movieModeScreenID
+        // AppKit lists the primary display first. NSScreen.main follows the key window.
+        let mainScreen = screens.first
 
         return screens.map { screen in
             DisplaySnapshot(
                 id: screen.movieModeScreenID,
                 frame: screen.frame,
-                isMain: screen.movieModeScreenID == mainScreenID
+                isMain: screen == mainScreen
             )
         }
     }

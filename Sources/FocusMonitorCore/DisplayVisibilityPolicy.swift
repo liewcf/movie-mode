@@ -50,7 +50,7 @@ public struct DisplayVisibilityPolicy: Equatable, Sendable {
     }
 
     public func shouldAutoActivate(displays: [DisplaySnapshot], playingDisplayID: String?) -> Bool {
-        guard let playingDisplayID else {
+        guard let playingDisplayID, displays.contains(where: { $0.id == playingDisplayID }) else {
             return false
         }
 

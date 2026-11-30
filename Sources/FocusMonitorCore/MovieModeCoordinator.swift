@@ -6,7 +6,8 @@ public final class MovieModeCoordinator: ObservableObject {
 
     private let displayProvider: DisplayProviding
     private var settings: MovieModeSettings
-    private var currentPlayingDisplayID: String?
+    private var currentPlayback: FullscreenPlaybackEvent?
+    private var userControlsCurrentPlayback = false
 
     public init(
         displayProvider: DisplayProviding,
@@ -19,50 +20,45 @@ public final class MovieModeCoordinator: ObservableObject {
     }
 
     public func updateSettings(_ settings: MovieModeSettings) {
+        let visibilityChanged = self.settings.visibilityPolicy != settings.visibilityPolicy
         self.settings = settings
-
-        guard shieldController.isMovieModeActive else {
-            return
+        if !settings.autoMovieModeEnabled {
+            clearPlayback()
+            if shieldController.activationSource == .auto {
+                shieldController.deactivateMovieMode()
+            }
         }
-
-        refreshActiveShields()
+        if visibilityChanged {
+            reconcileMovieMode()
+        }
     }
 
     public func handleFullscreenEvent(_ event: FullscreenPlaybackEvent) {
         switch event.kind {
         case .entered:
-            currentPlayingDisplayID = event.displayID
             guard settings.autoMovieModeEnabled else {
                 return
             }
-
-            let displays = displayProvider.currentDisplays()
-            let policy = settings.visibilityPolicy
-
-            guard policy.shouldAutoActivate(displays: displays, playingDisplayID: event.displayID) else {
-                return
+            if currentPlayback?.bundleIdentifier != event.bundleIdentifier {
+                userControlsCurrentPlayback = false
             }
-
-            let shieldIDs = policy.shieldDisplayIDs(displays: displays, playingDisplayID: event.displayID)
-
-            if shieldController.isMovieModeActive, shieldController.activationSource == .auto {
-                shieldController.refreshDisplayConfiguration(shieldDisplayIDs: shieldIDs)
-            } else {
-                shieldController.activateMovieMode(shieldDisplayIDs: shieldIDs, activationSource: .auto)
-            }
+            currentPlayback = event
+            reconcileMovieMode()
 
         case .exited:
-            currentPlayingDisplayID = nil
-
-            guard shieldController.activationSource == .auto else {
+            guard currentPlayback?.bundleIdentifier == event.bundleIdentifier,
+                  currentPlayback?.displayID == event.displayID else {
                 return
             }
-
-            shieldController.deactivateMovieMode()
+            clearPlayback()
+            if shieldController.activationSource == .auto {
+                shieldController.deactivateMovieMode()
+            }
         }
     }
 
     public func toggleManualMovieMode() {
+        userControlsCurrentPlayback = currentPlayback != nil
         if shieldController.isMovieModeActive {
             shieldController.deactivateMovieMode()
             return
@@ -74,17 +70,14 @@ public final class MovieModeCoordinator: ObservableObject {
     public func activateManualMovieMode() {
         let displays = displayProvider.currentDisplays()
         let policy = settings.visibilityPolicy
-        let shieldIDs = policy.manualShieldDisplayIDs(displays: displays)
+        let shieldIDs = policy.shieldDisplayIDs(displays: displays, playingDisplayID: currentPlayback?.displayID)
         shieldController.activateMovieMode(shieldDisplayIDs: shieldIDs, activationSource: .manual)
     }
 
     public func toggleManualMovieModePreservingAutoIfActive() {
-        if shieldController.isMovieModeActive {
-            if shieldController.activationSource == .auto {
-                shieldController.promoteToManualActivation()
-            } else {
-                shieldController.deactivateMovieMode()
-            }
+        if shieldController.activationSource == .auto {
+            userControlsCurrentPlayback = currentPlayback != nil
+            shieldController.promoteToManualActivation()
             return
         }
 
@@ -92,24 +85,44 @@ public final class MovieModeCoordinator: ObservableObject {
     }
 
     public func refreshActiveShields() {
-        let displays = displayProvider.currentDisplays()
-        let policy = settings.visibilityPolicy
-
-        let shieldIDs: Set<String>
-        if let playingDisplayID = currentPlayingDisplayID {
-            shieldIDs = policy.shieldDisplayIDs(displays: displays, playingDisplayID: playingDisplayID)
-        } else {
-            shieldIDs = policy.manualShieldDisplayIDs(displays: displays)
+        if shieldController.isMovieModeActive {
+            reconcileMovieMode()
         }
-
-        shieldController.refreshDisplayConfiguration(shieldDisplayIDs: shieldIDs)
     }
 
     public func handleDisplayConfigurationChanged() {
-        guard shieldController.isMovieModeActive else {
+        reconcileMovieMode()
+    }
+
+    private func reconcileMovieMode() {
+        let playingDisplayID = currentPlayback?.displayID
+        guard shieldController.isMovieModeActive || playingDisplayID != nil else {
             return
         }
 
-        refreshActiveShields()
+        let displays = displayProvider.currentDisplays()
+        let policy = settings.visibilityPolicy
+        let shouldActivateAutomatically = settings.autoMovieModeEnabled
+            && !userControlsCurrentPlayback
+            && policy.shouldAutoActivate(displays: displays, playingDisplayID: playingDisplayID)
+
+        if shouldActivateAutomatically {
+            let shieldIDs = policy.shieldDisplayIDs(displays: displays, playingDisplayID: playingDisplayID)
+            if shieldController.activationSource == .auto {
+                shieldController.refreshDisplayConfiguration(shieldDisplayIDs: shieldIDs)
+            } else {
+                shieldController.activateMovieMode(shieldDisplayIDs: shieldIDs, activationSource: .auto)
+            }
+        } else if shieldController.activationSource == .auto {
+            shieldController.deactivateMovieMode()
+        } else if shieldController.isMovieModeActive {
+            let shieldIDs = policy.shieldDisplayIDs(displays: displays, playingDisplayID: playingDisplayID)
+            shieldController.refreshDisplayConfiguration(shieldDisplayIDs: shieldIDs)
+        }
+    }
+
+    private func clearPlayback() {
+        currentPlayback = nil
+        userControlsCurrentPlayback = false
     }
 }

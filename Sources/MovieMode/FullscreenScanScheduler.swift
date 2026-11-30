@@ -12,14 +12,19 @@ final class FullscreenScanScheduler {
     }
 
     func start() {
-        stop()
-        scan()
+        guard timer == nil else {
+            return
+        }
 
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scan()
+                guard let self, self.timer != nil else {
+                    return
+                }
+                self.scan()
             }
         }
+        timer.tolerance = interval * 0.2
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }

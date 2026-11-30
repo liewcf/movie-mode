@@ -44,6 +44,10 @@ struct MovieModeSettingsView: View {
 
                 if store.settings.displayRule == .watch {
                     Picker("Watch display", selection: watchDisplayBinding) {
+                        if let saved = store.settings.watchDisplayID,
+                           !store.availableDisplays.contains(where: { $0.id == saved }) {
+                            Text("Disconnected display").tag(saved)
+                        }
                         ForEach(store.availableDisplays) { display in
                             Text(display.name).tag(display.id)
                         }
@@ -116,7 +120,8 @@ struct MovieModeSettingsView: View {
     }
 
     private func requestAccessibilityPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        // The SDK imports kAXTrustedCheckOptionPrompt as a mutable global.
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         AXIsProcessTrustedWithOptions(options)
     }
 }
@@ -132,7 +137,7 @@ final class ObservableMovieModeSettingsStore: ObservableObject {
     @Published private(set) var availableDisplays: [DisplayOption] = []
 
     private let defaultsStore: UserDefaultsMovieModeSettingsStore
-    var onSettingsChanged: ((MovieModeSettings) -> Void)?
+    var onSettingsChanged: ((_ previous: MovieModeSettings, _ current: MovieModeSettings) -> Void)?
 
     init(defaultsStore: UserDefaultsMovieModeSettingsStore = UserDefaultsMovieModeSettingsStore()) {
         self.defaultsStore = defaultsStore
@@ -140,10 +145,11 @@ final class ObservableMovieModeSettingsStore: ObservableObject {
     }
 
     func refreshDisplays() {
-        availableDisplays = NSScreen.screens.map { screen in
+        let screens = NSScreen.screens
+        availableDisplays = screens.map { screen in
             let name = screen.localizedName
             let id = screen.movieModeScreenID
-            let mainSuffix = screen == NSScreen.main ? " (Main)" : ""
+            let mainSuffix = screen == screens.first ? " (Main)" : ""
             return DisplayOption(id: id, name: "\(name)\(mainSuffix)")
         }
 
@@ -153,7 +159,7 @@ final class ObservableMovieModeSettingsStore: ObservableObject {
     /// Updates watch display default without running `onSettingsChanged` (avoids re-entrancy while opening Settings).
     private func applyDefaultWatchDisplayIDIfNeeded() {
         guard settings.watchDisplayID == nil,
-              let mainID = NSScreen.main?.movieModeScreenID
+              let mainID = availableDisplays.first?.id
         else {
             return
         }
@@ -165,10 +171,12 @@ final class ObservableMovieModeSettingsStore: ObservableObject {
     }
 
     func update(_ transform: (inout MovieModeSettings) -> Void) {
-        var next = settings
+        let previous = settings
+        var next = previous
         transform(&next)
+        guard next != previous else { return }
         settings = next
         defaultsStore.settings = next
-        onSettingsChanged?(next)
+        onSettingsChanged?(previous, next)
     }
 }

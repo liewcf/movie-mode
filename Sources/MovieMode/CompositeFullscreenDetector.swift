@@ -1,18 +1,28 @@
 import AppKit
-import ApplicationServices
 import FocusMonitorCore
 
 @MainActor
 final class CompositeFullscreenDetector: FullscreenPlaybackDetecting {
+    struct FrontmostApplication {
+        let processIdentifier: pid_t
+        let bundleIdentifier: String
+    }
+
+    struct WindowSample {
+        let frontmost: FrontmostApplication?
+        let displays: [FullscreenMatchSelector.Display]
+        let evidence: FullscreenMatchSelector.WindowEvidence
+    }
+
     var onEvent: ((FullscreenPlaybackEvent) -> Void)?
 
     private var scheduler: FullscreenScanScheduler?
     private var workspaceObserver: NSObjectProtocol?
-    private var activeSession: (displayID: String, bundleIdentifier: String)?
+    private var accessibilityScan: Task<Void, Never>?
+    private var activeSession: FullscreenMatchSelector.Candidate?
     private var consecutiveNoPlaybackCount = 0
-    private var sessionStartedAt: Date?
-    private var lastExitedAt: Date?
-    private var browserWatchLatched = false
+    private var sessionStartedAt: TimeInterval?
+    private var lastExitedAt: TimeInterval?
     private var peakBrowserCoverage: CGFloat = 0
     /// Suppress false exits while Chrome finishes entering fullscreen and shields settle.
     private let activationGraceDuration: TimeInterval = 3
@@ -22,20 +32,32 @@ final class CompositeFullscreenDetector: FullscreenPlaybackDetecting {
     private let browserExitScansPlaybackEnded = 8
     private let nativeExitScansWhileFrontmost = 6
     private let nativeExitScansWhenBackgrounded = 2
-    private let settingsStore: MovieModeSettingsStore
+    private let settingsProvider: () -> MovieModeSettings
+    private let sampleWindows: @MainActor (Set<String>) -> WindowSample
+    private let uptime: () -> TimeInterval
 
-    init(settingsStore: MovieModeSettingsStore) {
-        self.settingsStore = settingsStore
+    init(
+        settingsProvider: @escaping () -> MovieModeSettings,
+        sampleWindows: @escaping @MainActor (Set<String>) -> WindowSample = {
+            CompositeFullscreenDetector.sampleSystemWindows(allowlist: $0)
+        },
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.settingsProvider = settingsProvider
+        self.sampleWindows = sampleWindows
+        self.uptime = uptime
     }
 
     func start() {
-        stop()
+        guard scheduler == nil else {
+            return
+        }
 
         let scheduler = FullscreenScanScheduler { [weak self] in
             self?.scan()
         }
-        scheduler.start()
         self.scheduler = scheduler
+        scheduler.start()
 
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -53,55 +75,114 @@ final class CompositeFullscreenDetector: FullscreenPlaybackDetecting {
     func stop() {
         scheduler?.stop()
         scheduler = nil
+        accessibilityScan?.cancel()
 
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
             self.workspaceObserver = nil
         }
 
-        if activeSession != nil {
-            emitExitedIfNeeded()
-        }
-    }
-
-    func restartIfNeeded() {
-        stop()
-        start()
+        emitExitedIfNeeded()
+        lastExitedAt = nil
     }
 
     func resetTracking() {
+        accessibilityScan?.cancel()
         activeSession = nil
         consecutiveNoPlaybackCount = 0
         sessionStartedAt = nil
-        browserWatchLatched = false
         peakBrowserCoverage = 0
     }
 
     func scanNow() {
+        accessibilityScan?.cancel()
         scan()
     }
 
     func resync() {
-        resetTracking()
+        // Preserve the session so missed fullscreen exits during sleep can still be emitted.
         scanNow()
     }
 
     private func scan() {
-        let settings = settingsStore.settings
-        let allowlist = MovieModeBundleAllowlist.resolvedIdentifiers(from: settings)
-        let screens = NSScreen.screens
-        let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]]
+        guard scheduler != nil, accessibilityScan == nil else {
+            return
+        }
 
-        if let match = findFullscreenMatch(windowList: windowList) {
-            if activeSession == nil, isWithinEnterCooldown {
+        let settings = settingsProvider()
+        let allowlist = MovieModeBundleAllowlist.resolvedIdentifiers(from: settings)
+        let sample = sampleWindows(allowlist)
+
+        guard let frontmost = sample.frontmost,
+              FullscreenMatchSelector.shouldInspectAccessibility(
+                  bundleIdentifier: frontmost.bundleIdentifier,
+                  allowlist: allowlist,
+                  enabled: settings.useAccessibilityDetection
+              )
+        else {
+            process(sample)
+            return
+        }
+
+        // Only one request may run at a time, including across stop/start.
+        let displays = sample.displays
+        let processIdentifier = frontmost.processIdentifier
+        let bundleIdentifier = frontmost.bundleIdentifier
+        accessibilityScan = Task { [weak self] in
+            guard !Task.isCancelled,
+                  self?.isCurrentAccessibilityScan(settings: settings, processIdentifier: processIdentifier) == true
+            else {
+                self?.accessibilityScan = nil
+                self?.scan()
+                return
+            }
+
+            let query = Task.detached(priority: .utility) {
+                FullscreenMatchSelector.accessibilityCandidate(
+                    processIdentifier: processIdentifier,
+                    bundleIdentifier: bundleIdentifier,
+                    displays: displays
+                )
+            }
+            let candidate = await withTaskCancellationHandler {
+                await query.value
+            } onCancel: {
+                query.cancel()
+            }
+
+            guard let self else {
+                return
+            }
+            self.accessibilityScan = nil
+            guard !Task.isCancelled,
+                  self.isCurrentAccessibilityScan(settings: settings, processIdentifier: processIdentifier)
+            else {
+                self.scan()
+                return
+            }
+
+            self.process(sample, accessibilityCandidate: candidate)
+        }
+    }
+
+    private func isCurrentAccessibilityScan(settings: MovieModeSettings, processIdentifier: pid_t) -> Bool {
+        scheduler != nil
+            && settingsProvider() == settings
+            && NSWorkspace.shared.frontmostApplication?.processIdentifier == processIdentifier
+    }
+
+    private func process(
+        _ sample: WindowSample,
+        accessibilityCandidate: FullscreenMatchSelector.Candidate? = nil
+    ) {
+        let now = uptime()
+        if let match = accessibilityCandidate ?? sample.evidence.bestCandidate {
+            if activeSession == nil, let lastExitedAt, now - lastExitedAt < enterCooldownAfterExit {
                 return
             }
 
             consecutiveNoPlaybackCount = 0
-            applyMatch(match, windowList: windowList, screens: screens)
+            applyMatch(match, evidence: sample.evidence, now: now)
             return
         }
 
@@ -109,232 +190,73 @@ final class CompositeFullscreenDetector: FullscreenPlaybackDetecting {
             return
         }
 
-        if evaluateBrowserSession(
-            session: session,
-            windowList: windowList,
-            screens: screens,
-            allowlist: allowlist,
-            settings: settings
-        ) {
-            consecutiveNoPlaybackCount = 0
-            return
+        let isFrontmost = sample.frontmost?.bundleIdentifier == session.bundleIdentifier
+        let isBrowser = FullscreenMatchSelector.browserBundleIdentifiers.contains(session.bundleIdentifier)
+        if isBrowser {
+            let browserDisplay = FullscreenMatchSelector.BrowserDisplay(
+                bundleIdentifier: session.bundleIdentifier, displayID: session.displayID
+            )
+            let window = sample.evidence.browserWindows[browserDisplay, default: .init()]
+            if isFrontmost {
+                peakBrowserCoverage = max(peakBrowserCoverage, window.coverage)
+            }
+
+            if window.hasPresentationOverlay || (isFrontmost && !FullscreenMatchSelector.browserPlaybackLikelyEnded(
+                currentCoverage: window.coverage,
+                peakCoverage: peakBrowserCoverage,
+                overlayVisible: false,
+                strictFullscreenVisible: false
+            )) {
+                consecutiveNoPlaybackCount = 0
+                return
+            }
         }
 
-        if playbackStillActive(
-            session: session,
-            windowList: windowList,
-            allowlist: allowlist,
-            settings: settings
-        ) {
-            consecutiveNoPlaybackCount = 0
-            return
-        }
-
-        if isWithinActivationGracePeriod {
+        if let sessionStartedAt, now - sessionStartedAt < activationGraceDuration {
             return
         }
 
         consecutiveNoPlaybackCount += 1
-
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let exitThreshold: Int
-        if FullscreenMatchSelector.browserBundleIdentifiers.contains(session.bundleIdentifier) {
-            exitThreshold = frontmost == session.bundleIdentifier
-                ? browserExitScansPlaybackEnded
-                : browserExitScansWhenBackgrounded
+        if isBrowser {
+            exitThreshold = isFrontmost ? browserExitScansPlaybackEnded : browserExitScansWhenBackgrounded
         } else {
-            exitThreshold = frontmost == session.bundleIdentifier
-                ? nativeExitScansWhileFrontmost
-                : nativeExitScansWhenBackgrounded
+            exitThreshold = isFrontmost ? nativeExitScansWhileFrontmost : nativeExitScansWhenBackgrounded
         }
 
-        guard consecutiveNoPlaybackCount >= exitThreshold else {
-            return
+        if consecutiveNoPlaybackCount >= exitThreshold {
+            emitExitedIfNeeded()
         }
-
-        consecutiveNoPlaybackCount = 0
-        clearBrowserLatchState()
-        emitExitedIfNeeded()
-    }
-
-    /// Browser sessions latch while Chrome is frontmost; exit when coverage drops after true fullscreen.
-    private func evaluateBrowserSession(
-        session: (displayID: String, bundleIdentifier: String),
-        windowList: [[String: Any]]?,
-        screens: [NSScreen],
-        allowlist: Set<String>,
-        settings: MovieModeSettings
-    ) -> Bool {
-        guard FullscreenMatchSelector.browserBundleIdentifiers.contains(session.bundleIdentifier) else {
-            return false
-        }
-
-        guard browserWatchLatched else {
-            return false
-        }
-
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        guard frontmost == session.bundleIdentifier else {
-            return false
-        }
-
-        let currentCoverage = FullscreenMatchSelector.largestWindowCoverage(
-            forBundleIdentifier: session.bundleIdentifier,
-            cgWindowList: windowList,
-            screens: screens
-        )
-        peakBrowserCoverage = max(peakBrowserCoverage, currentCoverage)
-
-        let overlayVisible = FullscreenMatchSelector.hasPresentationOverlay(
-            forBundleIdentifier: session.bundleIdentifier,
-            cgWindowList: windowList,
-            screens: screens
-        )
-        let strictVisible = FullscreenMatchSelector.hasFullscreenPlayback(
-            forBundleIdentifier: session.bundleIdentifier,
-            cgWindowList: windowList,
-            screens: screens,
-            allowlist: allowlist,
-            includeAccessibility: settings.useAccessibilityDetection
-        )
-
-        if overlayVisible || strictVisible || FullscreenMatchSelector.browserPlaybackIsActive(
-            forBundleIdentifier: session.bundleIdentifier,
-            cgWindowList: windowList,
-            screens: screens,
-            allowlist: allowlist,
-            includeAccessibility: settings.useAccessibilityDetection
-        ) {
-            return true
-        }
-
-        return !FullscreenMatchSelector.browserPlaybackLikelyEnded(
-            currentCoverage: currentCoverage,
-            peakCoverage: peakBrowserCoverage,
-            overlayVisible: overlayVisible,
-            strictFullscreenVisible: strictVisible
-        )
-    }
-
-    private var isWithinEnterCooldown: Bool {
-        guard let lastExitedAt else {
-            return false
-        }
-
-        return Date().timeIntervalSince(lastExitedAt) < enterCooldownAfterExit
-    }
-
-    private func playbackStillActive(
-        session: (displayID: String, bundleIdentifier: String),
-        windowList: [[String: Any]]?,
-        allowlist: Set<String>,
-        settings: MovieModeSettings
-    ) -> Bool {
-        let screens = NSScreen.screens
-        let includeAccessibility = settings.useAccessibilityDetection
-
-        if FullscreenMatchSelector.browserBundleIdentifiers.contains(session.bundleIdentifier) {
-            return FullscreenMatchSelector.browserPlaybackIsActive(
-                forBundleIdentifier: session.bundleIdentifier,
-                cgWindowList: windowList,
-                screens: screens,
-                allowlist: allowlist,
-                includeAccessibility: includeAccessibility
-            )
-        }
-
-        return FullscreenMatchSelector.hasFullscreenPlayback(
-            forBundleIdentifier: session.bundleIdentifier,
-            cgWindowList: windowList,
-            screens: screens,
-            allowlist: allowlist,
-            includeAccessibility: includeAccessibility
-        )
-    }
-
-    private var isWithinActivationGracePeriod: Bool {
-        guard let sessionStartedAt else {
-            return false
-        }
-
-        return Date().timeIntervalSince(sessionStartedAt) < activationGraceDuration
-    }
-
-    private func findFullscreenMatch(windowList: [[String: Any]]?) -> (displayID: String, bundleIdentifier: String)? {
-        let settings = settingsStore.settings
-        let allowlist = MovieModeBundleAllowlist.resolvedIdentifiers(from: settings)
-
-        let match = FullscreenMatchSelector.selectBest(
-            cgWindowList: windowList,
-            screens: NSScreen.screens,
-            allowlist: allowlist,
-            frontmostBundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-            includeAccessibility: settings.useAccessibilityDetection
-        )
-
-        guard let match else {
-            return nil
-        }
-
-        return (match.displayID, match.bundleIdentifier)
     }
 
     private func applyMatch(
-        _ match: (displayID: String, bundleIdentifier: String),
-        windowList: [[String: Any]]?,
-        screens: [NSScreen]
+        _ match: FullscreenMatchSelector.Candidate,
+        evidence: FullscreenMatchSelector.WindowEvidence,
+        now: TimeInterval
     ) {
-        let isNewSession = activeSession == nil || activeSession?.bundleIdentifier != match.bundleIdentifier
+        let browserDisplay = FullscreenMatchSelector.BrowserDisplay(
+            bundleIdentifier: match.bundleIdentifier, displayID: match.displayID
+        )
+        let coverage = evidence.browserWindows[browserDisplay]?.coverage ?? 0
 
         if let activeSession {
-            if activeSession.displayID == match.displayID, activeSession.bundleIdentifier == match.bundleIdentifier {
+            if activeSession.bundleIdentifier == match.bundleIdentifier, activeSession.displayID == match.displayID {
+                peakBrowserCoverage = max(peakBrowserCoverage, coverage)
                 return
             }
 
-            if activeSession.bundleIdentifier == match.bundleIdentifier {
-                self.activeSession = match
-                onEvent?(
-                    FullscreenPlaybackEvent(
-                        kind: .entered,
-                        displayID: match.displayID,
-                        bundleIdentifier: match.bundleIdentifier
-                    )
-                )
-                return
-            }
-
-            emitExitedIfNeeded()
-        }
-
-        if isNewSession {
-            sessionStartedAt = Date()
-            if FullscreenMatchSelector.browserBundleIdentifiers.contains(match.bundleIdentifier) {
-                browserWatchLatched = true
-                peakBrowserCoverage = FullscreenMatchSelector.largestWindowCoverage(
-                    forBundleIdentifier: match.bundleIdentifier,
-                    cgWindowList: windowList,
-                    screens: screens
-                )
-            } else {
-                browserWatchLatched = false
-                peakBrowserCoverage = 0
+            if activeSession.bundleIdentifier != match.bundleIdentifier {
+                emitExitedIfNeeded()
             }
         }
 
+        if activeSession == nil {
+            sessionStartedAt = now
+        }
+
+        peakBrowserCoverage = coverage
         activeSession = match
-        onEvent?(
-            FullscreenPlaybackEvent(
-                kind: .entered,
-                displayID: match.displayID,
-                bundleIdentifier: match.bundleIdentifier
-            )
-        )
-    }
-
-    private func clearBrowserLatchState() {
-        sessionStartedAt = nil
-        browserWatchLatched = false
-        peakBrowserCoverage = 0
+        onEvent?(FullscreenPlaybackEvent(kind: .entered, displayID: match.displayID, bundleIdentifier: match.bundleIdentifier))
     }
 
     private func emitExitedIfNeeded() {
@@ -342,14 +264,44 @@ final class CompositeFullscreenDetector: FullscreenPlaybackDetecting {
             return
         }
 
-        self.activeSession = nil
-        clearBrowserLatchState()
-        lastExitedAt = Date()
+        resetTracking()
+        lastExitedAt = uptime()
         onEvent?(
             FullscreenPlaybackEvent(
                 kind: .exited,
                 displayID: activeSession.displayID,
                 bundleIdentifier: activeSession.bundleIdentifier
+            )
+        )
+    }
+
+    private static func sampleSystemWindows(allowlist: Set<String>) -> WindowSample {
+        let frontmost: FrontmostApplication?
+        if let app = NSWorkspace.shared.frontmostApplication, let bundleID = app.bundleIdentifier {
+            frontmost = FrontmostApplication(processIdentifier: app.processIdentifier, bundleIdentifier: bundleID)
+        } else {
+            frontmost = nil
+        }
+
+        let displays: [FullscreenMatchSelector.Display] = NSScreen.screens.compactMap { screen in
+            guard let bounds = ScreenIdentity.quartzDisplayBounds(for: screen) else {
+                return nil
+            }
+            return FullscreenMatchSelector.Display(id: screen.movieModeScreenID, bounds: bounds)
+        }
+        let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] ?? []
+
+        return WindowSample(
+            frontmost: frontmost,
+            displays: displays,
+            evidence: FullscreenMatchSelector.inspectWindows(
+                windowList,
+                displays: displays,
+                allowlist: allowlist,
+                frontmostBundleIdentifier: frontmost?.bundleIdentifier
             )
         )
     }

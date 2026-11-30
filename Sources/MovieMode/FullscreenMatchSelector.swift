@@ -3,16 +3,30 @@ import ApplicationServices
 import CoreGraphics
 
 enum FullscreenMatchSelector {
-    struct Candidate: Equatable {
+    struct Candidate: Equatable, Sendable {
         let displayID: String
         let bundleIdentifier: String
         let score: Int
     }
 
-    struct Match {
-        let displayID: String
+    struct Display: Sendable {
+        let id: String
+        let bounds: CGRect
+    }
+
+    struct WindowEvidence {
+        var bestCandidate: Candidate?
+        var browserWindows: [BrowserDisplay: BrowserWindowEvidence] = [:]
+    }
+
+    struct BrowserDisplay: Hashable {
         let bundleIdentifier: String
-        let score: Int
+        let displayID: String
+    }
+
+    struct BrowserWindowEvidence: Equatable {
+        var coverage: CGFloat = 0
+        var hasPresentationOverlay = false
     }
 
     static let nativePlayerBundleIdentifiers: Set<String> = [
@@ -31,202 +45,170 @@ enum FullscreenMatchSelector {
         "com.operasoftware.Opera",
     ]
 
-    static let browserMinCoverage: CGFloat = 0.98
-    static let nativePlayerStrictMinCoverage: CGFloat = 0.98
-    static let nativePlayerFullscreenTolerance: CGFloat = 8
+    private static let browserMinCoverage: CGFloat = 0.98
+    private static let browserPresentationMinCoverage: CGFloat = 0.85
+    private static let browserFullscreenTolerance: CGFloat = 24
+    private static let nativePlayerStrictMinCoverage: CGFloat = 0.98
+    private static let nativePlayerFullscreenTolerance: CGFloat = 8
+    private static let accessibilityMessageTimeout: Float = 0.15
+    private static let focusedWindowAttributes = ["AXFullScreen", "AXFullscreen", kAXPositionAttribute, kAXSizeAttribute]
 
-    static let browserPresentationMinCoverage: CGFloat = 0.85
-    static let browserFullscreenTolerance: CGFloat = 24
-
-    static func selectBest(
-        cgWindowList: [[String: Any]]?,
-        screens: [NSScreen],
+    static func inspectWindows(
+        _ windowList: [[String: Any]],
+        displays: [Display],
         allowlist: Set<String>,
         frontmostBundleIdentifier: String?,
-        includeAccessibility: Bool
-    ) -> Match? {
-        var candidates: [Candidate] = []
+        resolveBundleIdentifier: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    ) -> WindowEvidence {
+        var evidence = WindowEvidence()
+        // Cache failed lookups too. Some system windows have no application bundle.
+        var bundleIdentifiers: [pid_t: String?] = [:]
 
-        if let cgWindowList {
-            candidates.append(
-                contentsOf: candidatesFromWindowList(
-                    cgWindowList,
-                    screens: screens,
-                    allowlist: allowlist,
-                    frontmostBundleIdentifier: frontmostBundleIdentifier
-                )
+        for info in windowList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int,
+                  let pid = pid_t(exactly: ownerPID), pid > 0
+            else {
+                continue
+            }
+
+            let bundleID: String?
+            if let cached = bundleIdentifiers[pid] {
+                bundleID = cached
+            } else {
+                bundleID = resolveBundleIdentifier(pid)
+                bundleIdentifiers.updateValue(bundleID, forKey: pid)
+            }
+
+            guard let bundleID, allowlist.contains(bundleID),
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = boundsDict["X"], let y = boundsDict["Y"],
+                  let width = boundsDict["Width"], let height = boundsDict["Height"],
+                  x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0
+            else {
+                continue
+            }
+
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            let bounds = CGRect(x: x, y: y, width: width, height: height)
+            let isBrowser = browserBundleIdentifiers.contains(bundleID)
+            var bestDisplay: Display?
+            var bestCoverage: CGFloat = 0
+
+            for display in displays {
+                let coverage = coverageRatio(windowBounds: bounds, screenFrame: display.bounds)
+                if isBrowser && coverage > 0 {
+                    let key = BrowserDisplay(bundleIdentifier: bundleID, displayID: display.id)
+                    var browserWindow = evidence.browserWindows[key, default: BrowserWindowEvidence()]
+                    browserWindow.coverage = max(browserWindow.coverage, coverage)
+                    if layer >= 1 && coverage >= browserPresentationMinCoverage {
+                        browserWindow.hasPresentationOverlay = true
+                    }
+                    evidence.browserWindows[key] = browserWindow
+                }
+                if coverage > bestCoverage && layerIsEligible(
+                    layer,
+                    bundleID: bundleID,
+                    coverage: coverage,
+                    windowBounds: bounds,
+                    displayBounds: display.bounds
+                ) {
+                    bestDisplay = display
+                    bestCoverage = coverage
+                }
+            }
+
+            guard let bestDisplay else {
+                continue
+            }
+
+            let score = score(
+                bundleID: bundleID,
+                frontmostBundleIdentifier: frontmostBundleIdentifier,
+                coverage: bestCoverage,
+                layer: layer,
+                accessibilityConfirmed: false
             )
+            if evidence.bestCandidate.map({ score > $0.score }) ?? true {
+                evidence.bestCandidate = Candidate(displayID: bestDisplay.id, bundleIdentifier: bundleID, score: score)
+            }
         }
 
-        if includeAccessibility, AXIsProcessTrusted() {
-            candidates.append(
-                contentsOf: candidatesFromAccessibility(
-                    screens: screens,
-                    allowlist: allowlist,
-                    frontmostBundleIdentifier: frontmostBundleIdentifier
-                )
-            )
-        }
+        return evidence
+    }
 
-        guard let best = candidates.max(by: { $0.score < $1.score }) else {
+    static func shouldInspectAccessibility(
+        bundleIdentifier: String,
+        allowlist: Set<String>,
+        enabled: Bool
+    ) -> Bool {
+        enabled && allowlist.contains(bundleIdentifier) && browserBundleIdentifiers.contains(bundleIdentifier)
+    }
+
+    /// Call off the main actor. AX requests can block while the target app is unresponsive.
+    static func accessibilityCandidate(
+        processIdentifier: pid_t,
+        bundleIdentifier: String,
+        displays: [Display]
+    ) -> Candidate? {
+        guard !Task.isCancelled, AXIsProcessTrusted() else {
             return nil
         }
 
-        return Match(displayID: best.displayID, bundleIdentifier: best.bundleIdentifier, score: best.score)
-    }
+        let application = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetMessagingTimeout(application, accessibilityMessageTimeout)
 
-    static func hasFullscreenPlayback(
-        forBundleIdentifier bundleID: String,
-        cgWindowList: [[String: Any]]?,
-        screens: [NSScreen],
-        allowlist: Set<String>,
-        includeAccessibility: Bool
-    ) -> Bool {
-        guard allowlist.contains(bundleID) else {
-            return false
+        var focusedWindowValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            application, kAXFocusedWindowAttribute as CFString, &focusedWindowValue
+        ) == .success,
+            !Task.isCancelled,
+            let focusedWindowValue,
+            CFGetTypeID(focusedWindowValue) == AXUIElementGetTypeID()
+        else {
+            return nil
         }
 
-        var candidates: [Candidate] = []
+        let window = focusedWindowValue as! AXUIElement
+        AXUIElementSetMessagingTimeout(window, accessibilityMessageTimeout)
+        var valueArray: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(
+            window, focusedWindowAttributes as CFArray, [], &valueArray
+        ) == .success,
+            !Task.isCancelled,
+            let values = valueArray as? [CFTypeRef],
+            let bounds = focusedFullscreenFrame(attributeValues: values)
+        else {
+            return nil
+        }
 
-        if let cgWindowList {
-            candidates.append(
-                contentsOf: candidatesFromWindowList(
-                    cgWindowList,
-                    screens: screens,
-                    allowlist: allowlist,
-                    frontmostBundleIdentifier: nil
+        var bestDisplay: Display?
+        var bestCoverage: CGFloat = 0
+        for display in displays {
+            let coverage = coverageRatio(windowBounds: bounds, screenFrame: display.bounds)
+            if coverage > bestCoverage && (
+                coverage >= browserMinCoverage || ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
+                    windowBounds: bounds,
+                    displayBounds: display.bounds,
+                    tolerance: browserFullscreenTolerance
                 )
-            )
+            ) {
+                bestDisplay = display
+                bestCoverage = coverage
+            }
         }
 
-        if includeAccessibility, AXIsProcessTrusted() {
-            candidates.append(
-                contentsOf: candidatesFromAccessibility(
-                    screens: screens,
-                    allowlist: allowlist,
-                    frontmostBundleIdentifier: nil
-                )
-            )
+        guard let bestDisplay else {
+            return nil
         }
 
-        return candidates.contains { $0.bundleIdentifier == bundleID }
-    }
-
-    /// Browser-only: true while YouTube f-key / HTML5 overlay or native window fullscreen is active.
-    static func browserPlaybackIsActive(
-        forBundleIdentifier bundleID: String,
-        cgWindowList: [[String: Any]]?,
-        screens: [NSScreen],
-        allowlist: Set<String>,
-        includeAccessibility: Bool
-    ) -> Bool {
-        guard browserBundleIdentifiers.contains(bundleID), allowlist.contains(bundleID) else {
-            return false
-        }
-
-        if hasPresentationOverlay(
-            forBundleIdentifier: bundleID,
-            cgWindowList: cgWindowList,
-            screens: screens
-        ) {
-            return true
-        }
-
-        return hasFullscreenPlayback(
-            forBundleIdentifier: bundleID,
-            cgWindowList: cgWindowList,
-            screens: screens,
-            allowlist: allowlist,
-            includeAccessibility: includeAccessibility
+        let score = score(
+            bundleID: bundleIdentifier,
+            frontmostBundleIdentifier: bundleIdentifier,
+            coverage: bestCoverage,
+            layer: 0,
+            accessibilityConfirmed: true
         )
-    }
-
-    static func hasPresentationOverlay(
-        forBundleIdentifier bundleID: String,
-        cgWindowList: [[String: Any]]?,
-        screens: [NSScreen]
-    ) -> Bool {
-        guard let cgWindowList else {
-            return false
-        }
-
-        for windowInfo in cgWindowList {
-            guard
-                let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: CGFloat],
-                let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? Int,
-                let app = NSRunningApplication(processIdentifier: pid_t(ownerPID)),
-                app.bundleIdentifier == bundleID
-            else {
-                continue
-            }
-
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            guard layer >= 1 else {
-                continue
-            }
-
-            let quartzBounds = CGRect(
-                x: boundsDict["X"] ?? 0,
-                y: boundsDict["Y"] ?? 0,
-                width: boundsDict["Width"] ?? 0,
-                height: boundsDict["Height"] ?? 0
-            )
-
-            for screen in screens {
-                guard let displayBounds = ScreenIdentity.quartzDisplayBounds(for: screen) else {
-                    continue
-                }
-
-                let coverage = coverageRatio(windowBounds: quartzBounds, screenFrame: displayBounds)
-                if coverage >= browserPresentationMinCoverage {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    /// Largest display coverage among all on-screen windows owned by the app (quartz space).
-    static func largestWindowCoverage(
-        forBundleIdentifier bundleID: String,
-        cgWindowList: [[String: Any]]?,
-        screens: [NSScreen]
-    ) -> CGFloat {
-        guard let cgWindowList else {
-            return 0
-        }
-
-        var best: CGFloat = 0
-
-        for windowInfo in cgWindowList {
-            guard
-                let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: CGFloat],
-                let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? Int,
-                let app = NSRunningApplication(processIdentifier: pid_t(ownerPID)),
-                app.bundleIdentifier == bundleID
-            else {
-                continue
-            }
-
-            let quartzBounds = CGRect(
-                x: boundsDict["X"] ?? 0,
-                y: boundsDict["Y"] ?? 0,
-                width: boundsDict["Width"] ?? 0,
-                height: boundsDict["Height"] ?? 0
-            )
-
-            for screen in screens {
-                guard let displayBounds = ScreenIdentity.quartzDisplayBounds(for: screen) else {
-                    continue
-                }
-
-                let coverage = coverageRatio(windowBounds: quartzBounds, screenFrame: displayBounds)
-                best = max(best, coverage)
-            }
-        }
-
-        return best
+        return Candidate(displayID: bestDisplay.id, bundleIdentifier: bundleIdentifier, score: score)
     }
 
     /// True when a browser session likely ended (exited YouTube f-key / double-click fullscreen).
@@ -255,147 +237,35 @@ enum FullscreenMatchSelector {
         return false
     }
 
-    private static func candidatesFromWindowList(
-        _ windowList: [[String: Any]],
-        screens: [NSScreen],
-        allowlist: Set<String>,
-        frontmostBundleIdentifier: String?
-    ) -> [Candidate] {
-        var candidates: [Candidate] = []
-
-        for windowInfo in windowList {
-            guard
-                let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: CGFloat],
-                let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? Int,
-                let app = NSRunningApplication(processIdentifier: pid_t(ownerPID)),
-                let bundleID = app.bundleIdentifier,
-                allowlist.contains(bundleID)
-            else {
-                continue
-            }
-
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            let quartzBounds = CGRect(
-                x: boundsDict["X"] ?? 0,
-                y: boundsDict["Y"] ?? 0,
-                width: boundsDict["Width"] ?? 0,
-                height: boundsDict["Height"] ?? 0
-            )
-
-            guard let (screen, coverage, _) = matchingScreenInQuartz(
-                for: quartzBounds,
-                among: screens,
-                bundleID: bundleID,
-                layer: layer
-            ) else {
-                continue
-            }
-
-            let score = score(
-                bundleID: bundleID,
-                frontmostBundleIdentifier: frontmostBundleIdentifier,
-                coverage: coverage,
-                layer: layer,
-                accessibilityConfirmed: false
-            )
-
-            candidates.append(
-                Candidate(displayID: screen.movieModeScreenID, bundleIdentifier: bundleID, score: score)
-            )
+    static func focusedFullscreenFrame(attributeValues: [CFTypeRef]) -> CGRect? {
+        guard attributeValues.count == focusedWindowAttributes.count else {
+            return nil
         }
 
-        return candidates
+        let fullscreen = attributeValues.prefix(2).contains { value in
+            CFGetTypeID(value) == CFBooleanGetTypeID() && CFEqual(value, kCFBooleanTrue)
+        }
+        guard fullscreen else {
+            return nil
+        }
+
+        return windowFrame(positionValue: attributeValues[2], sizeValue: attributeValues[3])
     }
 
-    private static func candidatesFromAccessibility(
-        screens: [NSScreen],
-        allowlist: Set<String>,
-        frontmostBundleIdentifier: String?
-    ) -> [Candidate] {
-        var candidates: [Candidate] = []
-
-        guard
-            let frontmostBundleIdentifier,
-            allowlist.contains(frontmostBundleIdentifier),
-            let app = NSWorkspace.shared.runningApplications.first(where: {
-                !$0.isTerminated && $0.bundleIdentifier == frontmostBundleIdentifier
-            }),
-            let bundleID = app.bundleIdentifier
-        else {
-            return []
-        }
-
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-              let windows = windowsValue as? [AXUIElement]
-        else {
-            return []
-        }
-
-        for window in windows where windowIsFullscreen(window) {
-            guard let axFrame = windowFrame(window) else {
-                continue
-            }
-
-            guard let (screen, coverage) = matchingScreenForAccessibility(
-                windowBounds: axFrame,
-                among: screens,
-                bundleID: bundleID
-            ) else {
-                continue
-            }
-
-            let score = score(
-                bundleID: bundleID,
-                frontmostBundleIdentifier: frontmostBundleIdentifier,
-                coverage: coverage,
-                layer: 0,
-                accessibilityConfirmed: true
-            )
-
-            candidates.append(
-                Candidate(displayID: screen.movieModeScreenID, bundleIdentifier: bundleID, score: score)
-            )
-        }
-
-        return candidates
-    }
-
-    private static func windowIsFullscreen(_ window: AXUIElement) -> Bool {
-        for attribute in ["AXFullScreen", "AXFullscreen"] {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(window, attribute as CFString, &value) == .success,
-                  let isFullscreen = value as? Bool
-            else {
-                continue
-            }
-
-            if isFullscreen {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    private static func windowFrame(_ window: AXUIElement) -> CGRect? {
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-
-        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-              let positionRef = positionValue,
-              let sizeRef = sizeValue
+    private static func windowFrame(positionValue: CFTypeRef, sizeValue: CFTypeRef) -> CGRect? {
+        // Core Foundation reference casts require checking the runtime type first.
+        guard CFGetTypeID(positionValue) == AXValueGetTypeID(),
+              CFGetTypeID(sizeValue) == AXValueGetTypeID()
         else {
             return nil
         }
 
         var position = CGPoint.zero
         var size = CGSize.zero
-
-        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &position),
-              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &position),
+              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size),
+              position.x.isFinite, position.y.isFinite,
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0
         else {
             return nil
         }
@@ -407,136 +277,32 @@ enum FullscreenMatchSelector {
         _ layer: Int,
         bundleID: String,
         coverage: CGFloat,
-        quartzWindowBounds: CGRect,
+        windowBounds: CGRect,
         displayBounds: CGRect
     ) -> Bool {
-        guard layer >= 0 && layer <= 25 else {
+        guard (0...25).contains(layer) else {
             return false
         }
 
         if nativePlayerBundleIdentifiers.contains(bundleID) {
-            return nativePlayerQualifies(
-                windowBounds: quartzWindowBounds,
-                displayBounds: displayBounds,
-                coverage: coverage
-            )
+            return coverage >= nativePlayerStrictMinCoverage
+                || ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
+                    windowBounds: windowBounds,
+                    displayBounds: displayBounds,
+                    tolerance: nativePlayerFullscreenTolerance
+                )
         }
 
         if browserBundleIdentifiers.contains(bundleID) {
-            if ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
-                windowBounds: quartzWindowBounds,
-                displayBounds: displayBounds,
-                tolerance: browserFullscreenTolerance
-            ) {
-                return true
-            }
-
-            // HTML5 / YouTube f-key overlays sit above the page at elevated layers.
-            if layer >= 1 && coverage >= browserPresentationMinCoverage {
-                return true
-            }
-
-            // Chrome native fullscreen sometimes uses elevated layers with a slight inset.
-            if layer > 0 && coverage >= 0.95 {
-                return true
-            }
-
-            return false
+            return (layer >= 1 && coverage >= browserPresentationMinCoverage)
+                || ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
+                    windowBounds: windowBounds,
+                    displayBounds: displayBounds,
+                    tolerance: browserFullscreenTolerance
+                )
         }
 
         return layer == 0 && coverage >= browserMinCoverage
-    }
-
-    private static func matchingScreenInQuartz(
-        for windowBounds: CGRect,
-        among screens: [NSScreen],
-        bundleID: String,
-        layer: Int
-    ) -> (NSScreen, CGFloat, CGRect)? {
-        var bestMatch: NSScreen?
-        var bestCoverage: CGFloat = 0
-        var bestDisplayBounds: CGRect = .zero
-
-        for screen in screens {
-            guard let displayBounds = ScreenIdentity.quartzDisplayBounds(for: screen) else {
-                continue
-            }
-
-            let coverage = coverageRatio(windowBounds: windowBounds, screenFrame: displayBounds)
-            guard layerIsEligible(
-                layer,
-                bundleID: bundleID,
-                coverage: coverage,
-                quartzWindowBounds: windowBounds,
-                displayBounds: displayBounds
-            ) else {
-                continue
-            }
-
-            if coverage > bestCoverage {
-                bestCoverage = coverage
-                bestMatch = screen
-                bestDisplayBounds = displayBounds
-            }
-        }
-
-        guard let bestMatch else {
-            return nil
-        }
-
-        return (bestMatch, bestCoverage, bestDisplayBounds)
-    }
-
-    private static func matchingScreenForAccessibility(
-        windowBounds: CGRect,
-        among screens: [NSScreen],
-        bundleID: String
-    ) -> (NSScreen, CGFloat)? {
-        var bestMatch: NSScreen?
-        var bestCoverage: CGFloat = 0
-
-        for screen in screens {
-            guard let displayBounds = ScreenIdentity.quartzDisplayBounds(for: screen) else {
-                continue
-            }
-
-            let coverage = coverageRatio(windowBounds: windowBounds, screenFrame: displayBounds)
-            let aligned = ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
-                windowBounds: windowBounds,
-                displayBounds: displayBounds,
-                tolerance: browserBundleIdentifiers.contains(bundleID) ? browserFullscreenTolerance : 8
-            )
-
-            guard nativePlayerBundleIdentifiers.contains(bundleID)
-                ? nativePlayerQualifies(windowBounds: windowBounds, displayBounds: displayBounds, coverage: coverage)
-                : aligned || coverage >= browserMinCoverage
-            else {
-                continue
-            }
-
-            if coverage > bestCoverage {
-                bestCoverage = coverage
-                bestMatch = screen
-            }
-        }
-
-        guard let bestMatch else {
-            return nil
-        }
-
-        return (bestMatch, bestCoverage)
-    }
-
-    private static func nativePlayerQualifies(
-        windowBounds: CGRect,
-        displayBounds: CGRect,
-        coverage: CGFloat
-    ) -> Bool {
-        ScreenIdentity.isQuartzWindowApproximatelyFullscreen(
-            windowBounds: windowBounds,
-            displayBounds: displayBounds,
-            tolerance: nativePlayerFullscreenTolerance
-        ) || coverage >= nativePlayerStrictMinCoverage
     }
 
     private static func coverageRatio(windowBounds: CGRect, screenFrame: CGRect) -> CGFloat {
@@ -546,7 +312,7 @@ enum FullscreenMatchSelector {
         }
 
         let screenArea = screenFrame.width * screenFrame.height
-        guard screenArea > 0 else {
+        guard screenArea.isFinite, screenArea > 0 else {
             return 0
         }
 

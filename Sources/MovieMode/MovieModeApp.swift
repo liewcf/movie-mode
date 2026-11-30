@@ -16,8 +16,7 @@ enum MovieModeApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let persistedSettings: UserDefaultsMovieModeSettingsStore
-    let settingsStore: ObservableMovieModeSettingsStore
+    private let settingsStore = ObservableMovieModeSettingsStore()
     private lazy var settingsWindowController = SettingsWindowController(settingsStore: settingsStore)
 
     private let displayProvider = AppKitDisplayProvider()
@@ -31,24 +30,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shieldController: shieldController,
         settings: settingsStore.settings
     )
-    private lazy var fullscreenDetector = CompositeFullscreenDetector(settingsStore: persistedSettings)
+    private lazy var fullscreenDetector = CompositeFullscreenDetector(
+        settingsProvider: { [settingsStore] in settingsStore.settings }
+    )
 
     private var statusItem: NSStatusItem?
     private var screenObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
 
-    override init() {
-        let persisted = UserDefaultsMovieModeSettingsStore()
-        self.persistedSettings = persisted
-        self.settingsStore = ObservableMovieModeSettingsStore(defaultsStore: persisted)
-        super.init()
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         configureStatusItem()
+        if CommandLine.arguments.dropFirst().contains("--verify-launch") {
+            updateStatusItem()
+            if statusItem?.button?.image != nil {
+                print("MovieMode startup verified")
+            }
+            NSApp.terminate(nil)
+            return
+        }
         observeScreenChanges()
         observeWorkspaceEvents()
+        settingsStore.refreshDisplays()
         configureSettings()
         coordinator.activateManualMovieMode()
         configureDetector()
@@ -70,18 +73,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configureSettings() {
-        settingsStore.onSettingsChanged = { [weak self] settings in
+        settingsStore.onSettingsChanged = { [weak self] previous, settings in
             guard let self else {
                 return
             }
 
             self.coordinator.updateSettings(settings)
-            self.fullscreenDetector.restartIfNeeded()
 
-            if settings.autoMovieModeEnabled {
-                self.fullscreenDetector.start()
-            } else {
-                self.fullscreenDetector.stop()
+            if previous.autoMovieModeEnabled != settings.autoMovieModeEnabled {
+                if settings.autoMovieModeEnabled {
+                    self.fullscreenDetector.start()
+                } else {
+                    self.fullscreenDetector.stop()
+                }
+            } else if settings.autoMovieModeEnabled,
+                      previous.useAccessibilityDetection != settings.useAccessibilityDetection
+                      || previous.enabledBundleIdentifiers != settings.enabledBundleIdentifiers {
+                self.fullscreenDetector.scanNow()
             }
 
             self.updateStatusItem()
@@ -90,10 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func configureDetector() {
         fullscreenDetector.onEvent = { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.coordinator.handleFullscreenEvent(event)
-                self?.updateStatusItem()
-            }
+            self?.coordinator.handleFullscreenEvent(event)
+            self?.updateStatusItem()
         }
 
         if settingsStore.settings.autoMovieModeEnabled {
@@ -156,25 +162,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObservers.append(sessionObserver)
     }
 
-    private func syncDetectorAfterMovieModeChange() {
-        if shieldController.isMovieModeActive {
-            return
-        }
-
-        fullscreenDetector.resetTracking()
-        if settingsStore.settings.autoMovieModeEnabled {
-            fullscreenDetector.scanNow()
-        }
-    }
-
     @objc private func handleStatusItemClick() {
         if NSApp.currentEvent?.type == .rightMouseUp {
             showContextMenu()
             return
         }
 
+        toggleMovieMode()
+    }
+
+    @objc private func toggleMovieMode() {
         coordinator.toggleManualMovieModePreservingAutoIfActive()
-        syncDetectorAfterMovieModeChange()
         updateStatusItem()
     }
 
@@ -227,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
-        let toggleItem = NSMenuItem(title: shieldController.toggleTitle, action: #selector(handleStatusItemClick), keyEquivalent: "")
+        let toggleItem = NSMenuItem(title: shieldController.toggleTitle, action: #selector(toggleMovieMode), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
 
