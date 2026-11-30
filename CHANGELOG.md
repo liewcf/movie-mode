@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0
+
+Released on December 1, 2026. [Download the universal zip](https://github.com/liewcf/movie-mode/releases/download/v0.3.0/MovieMode-v0.3.0.zip).
 
 - Opening MovieMode starts movie mode using your display rule. If your chosen watch display is disconnected, your main display stays visible.
 - Switching to manual control or turning movie mode off during playback now takes effect for the rest of that fullscreen session.

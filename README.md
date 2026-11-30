@@ -32,9 +32,11 @@ MovieMode is a small macOS menu bar app that helps you watch on one display whil
 
 ### Download From Releases
 
-Download the MovieMode zip from [GitHub Releases](https://github.com/liewcf/movie-mode/releases), unzip it, and move `MovieMode.app` to Applications. The published v0.2.0 build starts with movie mode off. From v0.3.0, opening the app immediately shields the displays selected by your display rule.
+MovieMode v0.3.0 is the latest release. The same app runs on Apple silicon and Intel Macs with macOS 13 or later. [Download the v0.3.0 universal zip](https://github.com/liewcf/movie-mode/releases/download/v0.3.0/MovieMode-v0.3.0.zip).
 
-The published v0.1.0 and v0.2.0 downloads lack an Apple Developer ID signature. If macOS blocks a download, you can build the app from source using the steps below.
+Unzip the download and move `MovieMode.app` to Applications. Opening the app immediately shields the displays selected by your display rule.
+
+The v0.3.0 download uses an ad hoc signature. If macOS blocks it, you can build the app from source using the steps below.
 
 ### Build From Source
 
